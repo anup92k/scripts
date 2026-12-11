@@ -3,8 +3,11 @@
 set -u
 
 PROGNAME="$(basename "$0")"
-VERSION="1.1"
-CURL_TIMEOUT=30
+VERSION="1.2"
+CURL_TIMEOUT=10
+RETRIES="${OPTFOCUS_RETRIES:-3}"          # GET/login retries before giving up
+SLEEP_BETWEEN="${OPTFOCUS_RETRY_DELAY:-2}" # seconds between retry attempts
+VERBOSE=0
 
 usage() {
 cat <<EOF
@@ -29,6 +32,14 @@ Options:
                  Grab it from browser DevTools - see OPTFOCUS_nagios_guide.md.
                  On this firmware the token never rotates, so it works long-term.
   -h             Show this help and exit
+  -v             Verbose debug trace to stderr (curl exit codes, retry attempts).
+                 Never pollutes the stdout output Nagios parses.
+
+Robustness:
+  The switch's embedded web server occasionally drops requests or serves them late.
+  The script retries up to RETRIES times before failing, and re-logs in only when a
+  token really looks rejected. Tune via env vars, e.g.:
+      OPTFOCUS_RETRIES=5 OPTFOCUS_RETRY_DELAY=3 $PROGNAME ...
 
 Exit codes (Nagios plugin status):
   0 OK         actual speed/duplex equals -s, or port is up when -s is omitted,
@@ -43,21 +54,23 @@ Performance data:
               '1000Full' -> speed=1000 ; a downed port reports speed=0.
 
 Examples:
-  $PROGNAME -H 192.168.17.4 -u admin -p 'PASSWORD' -C SESSIONTOKEN -P 4 -s 1000Full -d "Xbox"
+  $PROGNAME -H 192.168.192.6 -u admin -p 'PASSWORD' \\
+            -C SESSIONTOKEN -P 4 -s 1000Full -d "Xbox"
   -> OK: Port 4 (Xbox) state is 1000Full |speed=1000
 
-  $PROGNAME -H 192.168.17.4 -u admin -p 'PASSWORD' -C SESSIONTOKEN -P 2 -s Link Down -d "Unused"
+  $PROGNAME -H 192.168.192.6 -u admin -p 'PASSWORD' \
+            -C SESSIONTOKEN -P 2 -s Link Down -d "Unused"
   -> OK: Port 2 (Unused) state is Link Down |speed=0
      (unplugged port = expected; if it comes back up => WARNING)
 EOF
 }
-
 # ---- argument parsing --------------------------------------------------
 HOST="" PORT="" EXPECTED="" DESC="" USER="admin" PASS="" COOKIE=""
 
-while getopts "hH:P:s:d:u:p:C:" opt; do
+while getopts "hvH:P:s:d:u:p:C:" opt; do
     case "$opt" in
         h) usage; exit 0 ;;
+        v) VERBOSE=1 ;;
         H) HOST="$OPTARG" ;;
         P) PORT="$OPTARG" ;;
         s) EXPECTED="$OPTARG" ;;
@@ -77,7 +90,6 @@ fi
 
 DESC_LABEL=""
 [[ -n "$DESC" ]] && DESC_LABEL=" (${DESC})"
-
 # ---- python helper: pull one row out of the port table -----------------
 PARSER="$(mktemp /tmp/optfocus_parser.XXXXXX.py)"
 trap 'rm -f "$PARSER"' EXIT
@@ -98,35 +110,64 @@ print("NONE")
 sys.exit(1)
 PYEOF
 
-switch_get() {   # authenticated GET using the session token
-    curl -sS --compressed --max-time "${CURL_TIMEOUT:-10}" \
-        -H "Cookie: admin=${COOKIE}" "$@"
+log() { [[ "${VERBOSE:-0}" == 1 ]] && printf '[debug] %s\n' "$*" >&2; return 0; }
+
+fetch_page() {   # $1=URL ; on success sets global HTML, returns curl exit code
+    local rc=0
+    html="$(curl -sS --compressed --max-time "${CURL_TIMEOUT}" \
+                  -H "Cookie: admin=${COOKIE}" "$1")" || rc=$?
+    if (( rc != 0 )); then log "request to $1 failed (curl exit ${rc})"; return $rc; fi
+    log "got $(wc -c <<<"$html") bytes from $1"
+    return 0
 }
 
-login() {   # fallback: only when the stored token is rejected
-    local jar; jar="$(mktemp)"
-    curl -sS --compressed --max-time "${CURL_TIMEOUT:-10}" \
-        -c "$jar" -o /dev/null \
-        -d "username=${USER}&password=${PASS}&language=EN&Response=${COOKIE}" \
-        "${HOST}/login.cgi" >/dev/null 2>&1 || { rm -f "$jar"; return 1; }
+page_is_port_table() { grep -q "Port Setting" <<<"$html"; }   # authenticated-page marker
+
+fetch_with_retry() {   # retry GET until the authenticated port table page shows up
+    local i
+    for ((i=1; i<=RETRIES; i++)); do
+        if fetch_page "${HOST}/port.cgi" && page_is_port_table; then return 0; fi
+        log "attempt ${i}/${RETRIES}: port page not available yet"
+        (( i < RETRIES )) && sleep "${SLEEP_BETWEEN}"
+    done
+    return 1
+}
+
+do_login() {   # POST /login.cgi -> 0: new session cookie issued, 1: network failure, 2: no cookie issued
+    local jar rc=0 i
+    jar="$(mktemp)" || { log "mktemp failed"; return 1; }
+    for ((i=1; i<=RETRIES; i++)); do
+        rc=0
+        curl -sS --compressed --max-time "${CURL_TIMEOUT}" \
+             -c "$jar" -o /dev/null \
+             -d "username=${USER}&password=${PASS}&language=EN&Response=${COOKIE}" \
+             "${HOST}/login.cgi" >/dev/null 2>&1 \
+            || { rc=$?; log "login attempt ${i}/${RETRIES} failed (curl exit ${rc})"; sleep "${SLEEP_BETWEEN}"; }
+        (( rc == 0 )) && break
+    done
+    if (( rc != 0 )); then rm -f "$jar"; return 1; fi
     COOKIE="$(awk '$6=="admin"{print $7}' "$jar" | tail -n1)"
     rm -f "$jar"
-    [[ -n "$COOKIE" ]]
+    [[ -n "$COOKIE" ]] && { log "re-login OK, new session cookie issued"; return 0; }
+    log "login.cgi answered but issued no session cookie (credentials/token rejected?)"
+    return 2
 }
 
-# ---- fetch the port page -----------------------------------------------
-html="$(switch_get "${HOST}/port.cgi")" || {
-    echo "UNKNOWN: cannot reach ${HOST}/port.cgi (curl failure or timeout)"; exit 3; }
-
-if ! grep -q "Port Setting" <<<"$html"; then
-    if [[ -z "$PASS" ]] || ! login; then
-        echo "UNKNOWN: authentication failed (token rejected and no -p given, or login failed)"
+# ---- fetch the port page (with retry + clear error classification) ----
+if fetch_with_retry; then
+    : # token accepted directly
+else
+    if [[ -z "$PASS" ]]; then
+        echo "UNKNOWN: switch served login page after ${RETRIES} tries and no -p was given (token rejected or expired?)"
         exit 3
     fi
-    html="$(switch_get "${HOST}/port.cgi")" || {
-        echo "UNKNOWN: authentication failed after re-login"; exit 3; }
-    grep -q "Port Setting" <<<"$html" || {
-        echo "UNKNOWN: authentication failed after re-login"; exit 3; }
+    log "port page refused; attempting re-login with password (token may have rotated)"
+    do_login; rc=$?
+    case "$rc" in
+        0) fetch_with_retry || { echo "UNKNOWN: logged in but port page is still not served"; exit 3; } ;;
+        1) echo "UNKNOWN: cannot reach login.cgi on ${HOST} (network/timeout)"; exit 3 ;;
+        2) echo "UNKNOWN: switch rejected credentials or token (check -u/-p and current session)"; exit 3 ;;
+    esac
 fi
 
 # ---- parse the row for our port ----------------------------------------
