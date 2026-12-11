@@ -134,7 +134,7 @@ define host {
 ```
 define command{
     command_name    check_optfocus_port
-    command_line    $USER1$/my_check_optfocus_ports.sh -H $HOSTADDRESS$ -u 'admin' -p $_PASSWORD$ -C $_TOKEN$ -P $ARG1$ -s '$ARG2$' -d "$ARG3$"
+    command_line    $USER1$/my_check_optfocus_ports.sh -H $HOSTADDRESS$ -u 'admin' -p $_HOSTPASSWORD$ -C $_HOSTTOKEN$ -P $ARG1$ -s '$ARG2$' -d "$ARG3$"
 }
 ```
 
