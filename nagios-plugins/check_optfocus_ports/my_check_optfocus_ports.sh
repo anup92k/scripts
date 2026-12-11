@@ -4,7 +4,7 @@ set -u
 
 PROGNAME="$(basename "$0")"
 VERSION="1.1"
-CURL_TIMEOUT=10
+CURL_TIMEOUT=30
 
 usage() {
 cat <<EOF
