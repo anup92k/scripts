@@ -5,12 +5,17 @@ Monitoring script for **Optfocus web-managed switches** (tested on the
 only an HTTP/CGI web UI - so `my_check_optfocus_ports.sh` authenticates over HTTP and
 scrapes the port-status table from `port.cgi`.
 
+The script ships with **retry logic and precise error classification** (v1.3) : the
+switch's embedded web server occasionally returns tiny stub/error pages instead of the
+port table, so a single hiccup no longer turns into a misleading "authentication
+failed" or a failed check.
+
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `my_check_optfocus_ports.sh` | The Nagios plugin (bash + curl + a small embedded python parser) |
+| `my_check_optfocus_ports.sh` | The Nagios plugin (bash + curl + a small embedded python parser), v1.3 |
 
 **Requirements on the monitoring host :** `bash`, `curl`, `python3`.
 Install the script as : `/usr/local/nagios/libexec/my_check_optfocus_ports.sh`
@@ -65,6 +70,7 @@ my_check_optfocus_ports.sh -H 192.168.192.6 -u admin -p 'PASSWORD' \
 | `-u` / `-p` | Login user/password (default `admin`) | Password only needed if the token is rejected |
 | `-C` | Session token sent as `Cookie: admin=...` | See section 1 |
 | `-h` | Help | - |
+| `-v` | Verbose debug trace on **stderr** : curl exit codes, HTTP status codes, retry attempts, and a response-body dump whenever a page looks wrong | Stdout stays clean for Nagios |
 
 Valid `-s` values come from the switch's own UI (Port Setting page) :
 `Auto`, `10M/Half`, `10M/Full`, `100M/Half`, `100M/Full`, `1000M/Full`, `2500M/Full`,
@@ -72,6 +78,45 @@ and for the SFP+ port also `10G/Full`. Note that on copper ports the **Actual** 
 shows negotiated results like `100Full` / `1000Full` / `Link Down` - so `-s` must
 match what Actual displays (`Auto` config + negotiation), not necessarily the Config
 column value.
+
+
+### Retries and transient failures
+
+The switch's HTTP handler occasionally drops a request or answers with a ~160-byte
+stub page instead of the port table, then recovers seconds later. The script handles
+this :
+
+- It **retries** the authenticated GET up to `RETRIES` times (default **3**) with
+  `SLEEP_BETWEEN` seconds between attempts (default **2**), following redirects and
+  checking both the HTTP status code and the "Port Setting" marker in the body.
+- The same retry logic applies to the fallback login POST.
+- It only attempts a re-login when the server **explicitly asks for credentials**
+  (HTTP 401/403, or a password field in the response). Any other failure produces a
+  message that says what actually happened instead of blaming your token :
+
+  ```
+  UNKNOWN: switch did not serve the port page (HTTP 200) after 3 tries - switch busy or firmware hiccup? ...
+  UNKNOWN: cannot reach login.cgi on http://IP (network/timeout)
+  UNKNOWN: switch rejected credentials or token (check -u/-p and current session)
+  ```
+
+Tune via environment variables :
+
+```bash
+OPTFOCUS_RETRIES=6 OPTFOCUS_RETRY_DELAY=3 my_check_optfocus_ports.sh -H ... 
+```
+
+> **Timing note :** worst case a check can now take tens of seconds (retries x curl
+> timeouts). Keep the Nagios service `max_check_attempts`/timeout generous enough, or
+> lower the retries if your checks must stay fast.
+
+Use `-v` to see exactly what the switch returns when something looks wrong :
+
+```bash
+my_check_optfocus_ports.sh -H 192.168.192.4 -C TOKEN -P 8 -s '2500Full' -v
+# [debug] HTTP 200, 3912 bytes from http://192.168.192.4/port.cgi   (healthy run)
+# [debug] attempt 1/3: HTTP 200, not the port table (body: <html><head>...stub...)
+```
 
 
 #### Monitoring a port that should be **down** (e.g. spare ports)
@@ -97,7 +142,7 @@ alert on if someone connects to them.
 | 0 | OK | actual == `-s`, or port up when `-s` omitted, **or** `-s 'Link Down'` and the port is down | `OK: Port 4 (Xbox) state is 1000Full \|speed=1000` / `OK: Port 2 (Spare) state is Link Down \|speed=0` |
 | 1 | WARNING | port up but speed/duplex != `-s`, **or** port up while `-s 'Link Down'` expects it down | `WARNING: Port 6 (Xbox) state is 100Full, expected 1000Full \|speed=100` / `WARNING: Port 2 (Spare) state is 1000Full, expected Link Down \|speed=1000` |
 | 2 | CRITICAL | `Link Down` while `-s` expects a link-up speed (default behavior) | `CRITICAL: Port 7 (Xbox) state is Link Down \|speed=0` |
-| 3 | UNKNOWN | host unreachable / auth failed / bad `-P` | `UNKNOWN: port 9 not found in port table` |
+| 3 | UNKNOWN | host unreachable, auth rejected, switch not serving the port page after retries, or bad `-P` | `UNKNOWN: port 9 not found in port table` / `UNKNOWN: switch did not serve the port page (HTTP 200) ...` |
 
 > Note : WARNING uses exit code **1**, per the Nagios plugin spec. Exit code 2 always
 > means CRITICAL to Nagios, so a speed mismatch cannot be reported as "exit 2 + Warning".
@@ -158,32 +203,49 @@ define service{
 }
 ```
 
+> Because a single check can legitimately take tens of seconds when the switch hiccups
+> (retries + timeouts), consider `max_check_attempts 3` and an adequate timeout so one
+> bad HTTP response does not immediately page you.
+
 
 ## 4. Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
-| `UNKNOWN: authentication failed` | Token rotated/rejected. Run manually with `-p <password>`; if it re-logins OK, update the stored token - re-copy it from DevTools afterwards. |
-| `UNKNOWN: cannot reach .../port.cgi` | Wrong IP, switch down, or firewall. Test with `curl -sv http://IP/login.cgi`. Raise `CURL_TIMEOUT` env var if needed. |
+| `UNKNOWN: switch did not serve the port page (HTTP NNN) after N tries` | The switch answered but with an unexpected stub/error body - usually a transient handler hiccup; it recovers within seconds. Script already retried 3 times by default. Re-run with `-v` to see the actual body dump; if frequent, raise `OPTFOCUS_RETRIES` / `OPTFOCUS_RETRY_DELAY`, or let Nagios `max_check_attempts` absorb it. |
+| `UNKNOWN: switch asked for credentials ... and no -p was given` | Token expired/rotated (or a transient hiccup looked like it). Re-run manually with `-p <password>`; if re-login succeeds, copy a fresh token from DevTools and update your config. |
+| `UNKNOWN: cannot reach login.cgi on ... (network/timeout)` | The switch refused the login POST at the network level : wrong IP, switch down, firewall, or timeout. Test with `curl -sv http://IP/login.cgi`. Raise `CURL_TIMEOUT` if needed. |
+| `UNKNOWN: switch rejected credentials or token` | Login POST succeeded at HTTP level but issued **no session cookie** : wrong `-u`/`-p`, or the `-C` value no longer matches the current session (firmware update?). Re-copy both from DevTools. |
 | `UNKNOWN: port N not found` | `-P` must be the number shown in the UI (1-9). The SFP+ port is **9**; copper ports are 1-8. |
 | Port shows `Auto` config but check warns | `-s` must match the **Actual** column (`100Full`, not `Auto`). |
-| Intermittent failures | Increase `max_check_attempts`; some firmwares rate-limit rapid CGI hits - space checks a few minutes apart. |
+| First check after login fails, second succeeds | Classic transient : run both invocations with `-v` and compare the `[debug]` lines (HTTP code + body size/dump). Most often it is the stub-page case above. |
 
 ---
 
-## Appendix : what the script does internally
+## Appendix : what the script does internally (v1.3)
 
-1. GETs `http://<host>/port.cgi` with header `Cookie: admin=<token>`.
-2. If the response isn't the "Port Setting" page (auth rejected), it POSTs once to
-   `login.cgi` with `username=...&password=...&language=EN&Response=<token>`,
-   adopts any new cookie returned, and retries.
-3. The embedded python parser finds the `<tr>` row whose first cell equals
+1. GETs `http://<host>/port.cgi` with header `Cookie: admin=<token>`, **following
+   redirects**, and records the HTTP status code.
+2. Retries up to `OPTFOCUS_RETRIES` times (default 3, spaced `OPTFOCUS_RETRY_DELAY` s)
+   until the response contains the "Port Setting" marker - i.e. until the switch serves
+   the real port table instead of a login page or stub/error body.
+3. If it still fails after all retries :
+   - If the server **explicitly asked for credentials** (HTTP 401/403, or a `password`
+     field in the body), it POSTs to `login.cgi` with
+     `username=...&password=...&language=EN&Response=<token>` (also retried), adopts any
+     new cookie issued, and re-fetches the port page.
+   - Otherwise it reports a distinct UNKNOWN message (network vs not-served vs rejected)
+     instead of mislabeling a hiccup as an auth failure.
+4. The embedded python parser finds the `<tr>` row whose first cell equals
    `Port <N>` in the **status table** (skipping the config forms containing `<select>`)
    and returns the "Actual" speed/duplex column.
-4. Bash verdict: if the port is down, that's CRITICAL(2) unless `-s 'Link Down'`
+5. Bash verdict : if the port is down, that's CRITICAL(2) unless `-s 'Link Down'`
    explicitly expects it down (then OK(0)); otherwise equal to `-s`, or no `-s` given
    and link up -> OK(0); everything else -> WARNING(1). Performance data = leading
    digits of the actual value (`1000Full` -> `speed=1000`; downed port -> `speed=0`).
+6. With `-v`, every step (curl exit codes, HTTP codes, byte counts, body dumps on
+   suspicious responses) is printed to **stderr**, which Nagios never parses - so it is
+   safe to run `-v` directly from the command line while debugging.
 
 
 ## Credits
