@@ -3,7 +3,7 @@
 set -u
 
 PROGNAME="$(basename "$0")"
-VERSION="1.2"
+VERSION="1.3"
 CURL_TIMEOUT=10
 RETRIES="${OPTFOCUS_RETRIES:-3}"          # GET/login retries before giving up
 SLEEP_BETWEEN="${OPTFOCUS_RETRY_DELAY:-2}" # seconds between retry attempts
@@ -32,8 +32,8 @@ Options:
                  Grab it from browser DevTools - see OPTFOCUS_nagios_guide.md.
                  On this firmware the token never rotates, so it works long-term.
   -h             Show this help and exit
-  -v             Verbose debug trace to stderr (curl exit codes, retry attempts).
-                 Never pollutes the stdout output Nagios parses.
+  -v             Verbose debug trace to stderr: curl exits, HTTP status codes,
+                 and response-body dumps when a page looks wrong. Stdout stays clean.
 
 Robustness:
   The switch's embedded web server occasionally drops requests or serves them late.
@@ -92,7 +92,8 @@ DESC_LABEL=""
 [[ -n "$DESC" ]] && DESC_LABEL=" (${DESC})"
 # ---- python helper: pull one row out of the port table -----------------
 PARSER="$(mktemp /tmp/optfocus_parser.XXXXXX.py)"
-trap 'rm -f "$PARSER"' EXIT
+TMPBODY="$(mktemp)"
+trap 'rm -f "$PARSER" "$TMPBODY"' EXIT
 cat > "$PARSER" <<'PYEOF'
 import re, sys
 port = sys.argv[1]
@@ -112,12 +113,15 @@ PYEOF
 
 log() { [[ "${VERBOSE:-0}" == 1 ]] && printf '[debug] %s\n' "$*" >&2; return 0; }
 
-fetch_page() {   # $1=URL ; on success sets global HTML, returns curl exit code
-    local rc=0
-    html="$(curl -sS --compressed --max-time "${CURL_TIMEOUT}" \
-                  -H "Cookie: admin=${COOKIE}" "$1")" || rc=$?
-    if (( rc != 0 )); then log "request to $1 failed (curl exit ${rc})"; return $rc; fi
-    log "got $(wc -c <<<"$html") bytes from $1"
+HTTP_CODE="000"
+
+fetch_page() {   # $1=URL ; on success sets html, HTTP_CODE; returns curl exit code
+    local rc=0 out=""
+    out="$(curl -sSL --compressed --max-time "${CURL_TIMEOUT}" \
+                -H "Cookie: admin=${COOKIE}" -o "$TMPBODY" -w '%{http_code}' "$1")" || { rc=$?; log "request to $1 failed (curl exit ${rc})"; return 1; }
+    HTTP_CODE="${out:-000}"
+    html="$(cat -- "$TMPBODY" 2>/dev/null)"
+    log "HTTP ${HTTP_CODE}, $(wc -c <<<"$html") bytes from $1"
     return 0
 }
 
@@ -126,8 +130,14 @@ page_is_port_table() { grep -q "Port Setting" <<<"$html"; }   # authenticated-pa
 fetch_with_retry() {   # retry GET until the authenticated port table page shows up
     local i
     for ((i=1; i<=RETRIES; i++)); do
-        if fetch_page "${HOST}/port.cgi" && page_is_port_table; then return 0; fi
-        log "attempt ${i}/${RETRIES}: port page not available yet"
+        fetch_page "${HOST}/port.cgi" || {
+            log "attempt ${i}/${RETRIES}: curl failed"
+            (( i < RETRIES )) && sleep "${SLEEP_BETWEEN}"
+            continue
+        }
+        if page_is_port_table; then return 0; fi
+        # got a body but it isn't the port table: dump it in verbose mode to see WHY
+        log "attempt ${i}/${RETRIES}: HTTP ${HTTP_CODE}, not the port table (body: $(head -c 200 "$TMPBODY" | tr '\n' ' '))"
         (( i < RETRIES )) && sleep "${SLEEP_BETWEEN}"
     done
     return 1
@@ -157,11 +167,17 @@ do_login() {   # POST /login.cgi -> 0: new session cookie issued, 1: network fai
 if fetch_with_retry; then
     : # token accepted directly
 else
-    if [[ -z "$PASS" ]]; then
-        echo "UNKNOWN: switch served login page after ${RETRIES} tries and no -p was given (token rejected or expired?)"
+    # Did the server explicitly ask for credentials (auth challenge), or just fail to serve?
+    if [[ "$HTTP_CODE" == 401 || "$HTTP_CODE" == 403 ]] || grep -qi 'type="password"\|password' <<<"$html"; then
+        if [[ -z "$PASS" ]]; then
+            echo "UNKNOWN: switch asked for credentials after ${RETRIES} tries and no -p was given (token rejected or expired?)"
+            exit 3
+        fi
+        log "server asks for login; attempting re-login with password (token may have rotated)"
+    else
+        echo "UNKNOWN: switch did not serve the port page (HTTP ${HTTP_CODE}) after ${RETRIES} tries - switch busy or firmware hiccup? Retry later or use -v to see the body"
         exit 3
     fi
-    log "port page refused; attempting re-login with password (token may have rotated)"
     do_login; rc=$?
     case "$rc" in
         0) fetch_with_retry || { echo "UNKNOWN: logged in but port page is still not served"; exit 3; } ;;
