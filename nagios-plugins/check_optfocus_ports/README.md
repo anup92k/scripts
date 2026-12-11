@@ -115,17 +115,33 @@ the negotiated speed too).
 
 ## 3. Nagios configuration
 
+Example host definition :
+
+```
+define host {
+    use                     generic-host
+    host_name               my-optfocus-switch
+    address                 192.168.17.4
+    _password               AzErTy
+    _token                  345hjl345345jn34509flnk34509gslk
+    [...]
+}
+```
+
+
 `/usr/local/nagios/etc/objects/commands.cfg` :
 
 ```
 define command{
     command_name    check_optfocus_port
-    command_line    /usr/local/nagios/libexec/my_check_optfocus_ports.sh -H $HOSTADDRESS$ -u 'admin' -p $USER4$ -C $USER5$ -P $ARG1$ -s '$ARG2$' -d "$ARG3$"
+    command_line    $USER1$/my_check_optfocus_ports.sh -H $HOSTADDRESS$ -u 'admin' -p $_PASSWORD$ -C $_TOKEN$ -P $ARG1$ -s '$ARG2$' -d "$ARG3$"
 }
 ```
 
-As suggested here, pass `-p` and `-C` via macros you defined in your Nagios
-`resource.cfg` ($USER4$, etc...).
+As suggested here, pass `-p` and `-C` using Custom Object Variables defined in
+the host configuration.
+This way, you can use a single command for multiple switches.
+
 
 Service example :
 
@@ -133,10 +149,10 @@ Service example :
 define service{
     use                 generic-service
     host_name           my-optfocus-switch
-    service_description Port 4 Xbox
+    service_description Port 4 TV
     check_command       check_optfocus_port!4!1000Full!TV
-    check_interval      5
-    retry_interval      1
+    check_interval      30
+    retry_interval      2
     max_check_attempts  3
     notification_options w,u,c,r
 }
