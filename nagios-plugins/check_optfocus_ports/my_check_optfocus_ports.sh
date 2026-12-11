@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check_optfocus_ports.sh - Nagios check for one port on an Optfocus switch
+# my_check_optfocus_ports.sh - Nagios check for one port on an Optfocus switch
 set -u
 
 PROGNAME="$(basename "$0")"

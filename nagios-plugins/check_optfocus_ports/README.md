@@ -2,7 +2,7 @@
 
 Monitoring script for **Optfocus web-managed switches** (tested on the
 `OFS-M1XF1GT8` : 8x2.5G RJ45 + 1x SFP+). These firmwares expose **no SNMP and no CLI** -
-only an HTTP/CGI web UI - so `check_optfocus_ports.sh` authenticates over HTTP and
+only an HTTP/CGI web UI - so `my_check_optfocus_ports.sh` authenticates over HTTP and
 scrapes the port-status table from `port.cgi`.
 
 
@@ -10,10 +10,10 @@ scrapes the port-status table from `port.cgi`.
 
 | File | Purpose |
 |---|---|
-| `check_optfocus_ports.sh` | The Nagios plugin (bash + curl + a small embedded python parser) |
+| `my_check_optfocus_ports.sh` | The Nagios plugin (bash + curl + a small embedded python parser) |
 
 **Requirements on the monitoring host :** `bash`, `curl`, `python3`.
-Install the script as : `/usr/local/nagios/libexec/check_optfocus_ports.sh`
+Install the script as : `/usr/local/nagios/libexec/my_check_optfocus_ports.sh`
 (or `/usr/lib/nagios/plugins/` on Debian/Ubuntu), then `chmod +x` it.
 
 
@@ -50,7 +50,7 @@ log in again - if the cookie value is identical, you can use it indefinitely.
 ## 2. Using the script
 
 ```bash
-check_optfocus_ports.sh -H 192.168.192.6 -u admin -p 'PASSWORD' \
+my_check_optfocus_ports.sh -H 192.168.192.6 -u admin -p 'PASSWORD' \
     -C TOKEN -P 4 -s '1000Full' -d "Xbox"
 ```
 
@@ -81,7 +81,7 @@ unplugged** and switches to **WARNING if something gets plugged in**, with
 `|speed=0` so performance graphs stay flat/zero while all is well :
 
 ```bash
-check_optfocus_ports.sh -H 192.168.192.6 -C TOKEN -P 2 -s 'Link Down' -d "Spare"
+my_check_optfocus_ports.sh -H 192.168.192.6 -C TOKEN -P 2 -s 'Link Down' -d "Spare"
 # OK: Port 2 (Spare) state is Link Down |speed=0   -> unplugged, all good
 # WARNING: Port 2 (Spare) state is 1000Full ...    -> suddenly connected!
 ```
@@ -120,7 +120,7 @@ the negotiated speed too).
 ```
 define command{
     command_name    check_optfocus_port
-    command_line    /usr/local/nagios/libexec/check_optfocus_ports.sh -H $HOSTADDRESS$ -u 'admin' -p $USER4$ -C $USER5$ -P $ARG1$ -s '$ARG2$' -d "$ARG3$"
+    command_line    /usr/local/nagios/libexec/my_check_optfocus_ports.sh -H $HOSTADDRESS$ -u 'admin' -p $USER4$ -C $USER5$ -P $ARG1$ -s '$ARG2$' -d "$ARG3$"
 }
 ```
 
